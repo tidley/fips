@@ -313,7 +313,7 @@ defined in `src/config/node.rs`.
 | `enabled` | bool | `false` | Master switch. When false, the discovery runtime is not started. |
 | `advertise` | bool | `true` | If true, publish this node's own overlay advert. |
 | `advert_relays` | list | `["wss://relay.damus.io", "wss://nos.lol", "wss://offchain.pub"]` | Relays used to publish and fetch overlay adverts (kind 37195). |
-| `dm_relays` | list | same as `advert_relays` | Relays used for encrypted offer/answer signaling (kind 21059). |
+| `dm_relays` | list | same as `advert_relays` | Relays used for encrypted offer/answer signaling (NIP-17 gift-wrap kind 1059). |
 | `stun_servers` | list | `["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"]` | Baseline STUN servers used to observe the local reflexive address before a punch. |
 | `stun_server.mode` | enum | `auto` | Same-socket STUN responder mode: `off`, `auto`, or `on`. `auto` enables it for public UDP transports that are advertised on Nostr. |
 | `stun_server.advertise` | bool | `true` | Publish eligible public UDP endpoints as `stunServices` in this node's Nostr advert. |
@@ -471,7 +471,7 @@ address list with lower priority; the static list is tried first.
 
 For any endpoint shaped as `udp:nat`, dialing triggers an
 offer/answer exchange before the first packet is sent. Signaling events
-are Nostr kind `21059` (ephemeral, not stored by conforming relays),
+use canonical NIP-17 GiftWrap outer envelopes (kind `1059`) with NIP-40 expiration,
 gift-wrapped per [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
 and encrypted with [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md),
 so only the intended recipient can decrypt the payload.

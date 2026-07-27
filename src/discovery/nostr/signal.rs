@@ -42,7 +42,7 @@ pub(super) async fn build_signal_event(
     )
     .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
 
-    EventBuilder::new(Kind::Custom(SIGNAL_KIND), content)
+    EventBuilder::new(Kind::from(SIGNAL_KIND), content)
         .tags([Tag::public_key(receiver), Tag::expiration(expiration)])
         .sign_with_keys(&ephemeral)
         .map_err(|e| BootstrapError::Nostr(e.to_string()))
@@ -52,7 +52,7 @@ pub(super) async fn unwrap_signal_event(
     signer: &nostr::Keys,
     event: &Event,
 ) -> Result<UnwrappedSignal, BootstrapError> {
-    if event.kind != Kind::Custom(SIGNAL_KIND) {
+    if event.kind != Kind::from(SIGNAL_KIND) {
         return Err(BootstrapError::Protocol(
             "not a traversal signal".to_string(),
         ));

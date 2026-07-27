@@ -460,7 +460,7 @@ impl NostrDiscovery {
                         continue;
                     }
 
-                    if event.kind != Kind::Custom(SIGNAL_KIND) {
+                    if event.kind != Kind::from(SIGNAL_KIND) {
                         continue;
                     }
 
@@ -624,7 +624,7 @@ impl NostrDiscovery {
             .subscribe_to(
                 self.config.dm_relays.clone(),
                 Filter::new()
-                    .kind(Kind::Custom(SIGNAL_KIND))
+                    .kind(Kind::from(SIGNAL_KIND))
                     .pubkey(self.pubkey)
                     .since(signal_since),
                 None,

@@ -38,9 +38,9 @@ This choice avoids cross-peer state coupling and keeps NAT mappings, retry state
 | Purpose | Kind | Persistence |
 |---|---|---|
 | Service advertisement | `37195` (parameterized replaceable) | Persistent, updated by responder |
-| Signaling messages | `21059` (ephemeral gift-wrap) | Ephemeral, not stored by relays |
+| Signaling messages | `1059` (NIP-17 gift wrap) | Expiring |
 
-The service advertisement uses kind `37195`, an application-specific parameterized replaceable event in the NIP-01 replaceable range `30000–39999`. The digits visually spell `FIPS` (7=F, 1=I, 9=P, 5=S). The replaceable semantics let the responder update the advert in place under the same `d` tag. Signaling messages use ephemeral gift-wrapped events (kind `21059`, combining NIP-59 gift wrap with the ephemeral kind range `20000–29999`) to avoid relay storage.
+The service advertisement uses kind `37195`, an application-specific parameterized replaceable event in the NIP-01 replaceable range `30000–39999`. The digits visually spell `FIPS` (7=F, 1=I, 9=P, 5=S). The replaceable semantics let the responder update the advert in place under the same `d` tag. Signaling messages use the canonical NIP-17 gift-wrap outer envelope (kind `1059`) with a NIP-40 expiration tag. The inner rumor retains its application-specific kind.
 
 ---
 
@@ -133,14 +133,14 @@ Before sending any signaling message, the initiator binds a UDP socket and perfo
 
 ## Phase 3: Signaling — Offer (Initiator → Responder)
 
-The initiator constructs a signaling message containing its reflexive address and sends it to the responder as an ephemeral NIP-44 encrypted, NIP-59 gift-wrapped event.
+The initiator constructs a signaling message containing its reflexive address and sends it to the responder in a NIP-44 encrypted, NIP-17 gift-wrapped event.
 
 ### Signaling payload (JSON, before encryption)
 
 ```json
 {
   "app": "<app-namespace>",
-  "eventKind": 21059,
+  "eventKind": "<application-specific inner kind>",
   "type": "offer",
   "sessionId": "<random_hex_32>",
   "issuedAt": <unix_millis>,
@@ -167,13 +167,13 @@ The initiator constructs a signaling message containing its reflexive address an
 ### Wrapping and delivery
 
 1. Encrypt the JSON payload using NIP-44 to the responder's pubkey.
-2. Wrap in a NIP-59 gift-wrap event using an ephemeral kind (`21059`).
+2. Wrap it in a canonical NIP-17 gift-wrap event (outer kind `1059`), preserving the application's inner rumor kind.
 3. Add an `expiration` tag (NIP-40) set to `now + 120s`.
 4. Publish to the relay(s) listed in the responder's service advertisement.
 
 ```json
 {
-  "kind": 21059,
+  "kind": 1059,
   "pubkey": "<ephemeral_sender_pubkey>",
   "created_at": <timestamp>,
   "tags": [
@@ -189,7 +189,7 @@ The initiator also opens a subscription on the same relay(s) to listen for the r
 
 ```json
 ["REQ", "<sub_id>", {
-  "kinds": [21059],
+  "kinds": [1059],
   "#p": ["<initiator_pubkey>"],
   "since": <now - 5>
 }]
@@ -203,7 +203,7 @@ The responder maintains a standing subscription on its advertised relay(s):
 
 ```json
 ["REQ", "<sub_id>", {
-  "kinds": [21059],
+  "kinds": [1059],
   "#p": ["<responder_pubkey>"],
   "since": <now - 5>
 }]
@@ -223,7 +223,7 @@ Upon receiving and decrypting an offer, the responder:
 ```json
 {
   "app": "<app-namespace>",
-  "eventKind": 21059,
+  "eventKind": "<application-specific inner kind>",
   "type": "answer",
   "sessionId": "<same sessionId from offer>",
   "issuedAt": <unix_millis>,
@@ -318,7 +318,7 @@ After the hole punch succeeds (or fails), both peers perform cleanup:
 }
 ```
 
-3. Because the signaling events used an ephemeral kind (`21059`) with an `expiration` tag, well-behaved relays will discard them automatically even without explicit deletion.
+3. Signaling events carry an `expiration` tag, so well-behaved relays discard them after the TTL even without explicit deletion.
 
 If the responder is going offline permanently, it should also delete its kind `37195` service advertisement.
 

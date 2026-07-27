@@ -10,9 +10,9 @@ use super::runtime::NostrDiscovery;
 use super::signal::{
     build_peer_assist_probe, build_signal_event, create_assist_grant, create_assist_observed,
     create_assist_request, create_traversal_answer, create_traversal_offer,
-    parse_peer_assist_probe, validate_assist_grant_for_request, validate_assist_observed_for_grant,
-    validate_assist_request_freshness, validate_offer_freshness,
-    validate_traversal_answer_for_offer,
+    parse_peer_assist_probe, unwrap_signal_event, validate_assist_grant_for_request,
+    validate_assist_observed_for_grant, validate_assist_request_freshness,
+    validate_offer_freshness, validate_traversal_answer_for_offer,
 };
 use super::stun::{parse_stun_binding_success, parse_stun_url};
 use super::traversal::{
@@ -20,8 +20,9 @@ use super::traversal::{
     planned_remote_endpoints, session_hash,
 };
 use super::{
-    ADVERT_IDENTIFIER, ADVERT_KIND, ADVERT_VERSION, OverlayAdvert, OverlayEndpointAdvert,
-    OverlayTransportKind, PunchHint, PunchPacketKind, TraversalAddress,
+    ADVERT_IDENTIFIER, ADVERT_KIND, ADVERT_VERSION, BootstrapError, OverlayAdvert,
+    OverlayEndpointAdvert, OverlayTransportKind, PunchHint, PunchPacketKind, SIGNAL_KIND,
+    TraversalAddress,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -888,6 +889,38 @@ async fn signal_events_use_current_timestamps() {
 
     assert!(created_at >= before);
     assert!(created_at <= after);
+}
+
+#[tokio::test]
+async fn signal_events_use_canonical_gift_wrap_and_preserve_inner_kind() {
+    assert_eq!(SIGNAL_KIND, 1059);
+    let sender = nostr::Keys::generate();
+    let receiver = nostr::Keys::generate();
+    let rumor =
+        EventBuilder::new(Kind::Custom(42), "application payload").build(sender.public_key());
+
+    let event = build_signal_event(
+        &sender,
+        receiver.public_key(),
+        rumor,
+        Timestamp::from(Timestamp::now().as_secs() + 30),
+    )
+    .await
+    .expect("signal event should build");
+
+    assert_eq!(event.kind, Kind::GiftWrap);
+    let unwrapped = unwrap_signal_event(&receiver, &event)
+        .await
+        .expect("canonical gift wrap should unwrap");
+    assert_eq!(unwrapped.rumor.kind, Kind::Custom(42));
+
+    let legacy_event = EventBuilder::new(Kind::Custom(21059), "legacy envelope")
+        .sign_with_keys(&sender)
+        .expect("legacy event should build");
+    assert!(matches!(
+        unwrap_signal_event(&receiver, &legacy_event).await,
+        Err(BootstrapError::Protocol(_))
+    ));
 }
 
 #[tokio::test]

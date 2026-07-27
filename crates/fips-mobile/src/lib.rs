@@ -7,6 +7,8 @@
 //! dropbox terminology.
 
 pub mod quic;
+#[cfg(feature = "nostr-discovery")]
+pub mod session;
 
 pub use fips::mobile::{
     DROPBOX_BLOB_REPAIR_BATCH_SIZE, DROPBOX_BLOB_WINDOW_SIZE, DROPBOX_CHUNK_DATA_BYTES,
@@ -23,12 +25,21 @@ pub use fips::{
     decode_npub, encode_npub,
 };
 
+#[cfg(feature = "nostr-discovery")]
+pub use fips::{config::NostrDiscoveryConfig, quic::FipsQuicOptions};
+
 pub use fips::dropbox::{
     DROPBOX_BLOB_CHUNK_DATA_BYTES as FIPS_DROP_BLOB_CHUNK_DATA_BYTES,
     DROPBOX_BLOB_MISSING_REPORT_LIMIT as FIPS_DROP_BLOB_MISSING_REPORT_LIMIT,
     DROPBOX_SERVICE_PORT as FIPS_DROP_SERVICE_PORT, DropboxError as FipsDropError,
     DropboxMessage as FipsDropMessage, DropboxResult as FipsDropResult,
     encode_b64 as encode_fips_drop_b64, sha256_hex as fips_drop_sha256_hex,
+};
+
+#[cfg(feature = "nostr-discovery")]
+pub use session::{
+    FipsMobileQuicSession, FipsMobileQuicSessionConfig, FipsMobileQuicSessionError,
+    FipsMobileQuicSessionStatus,
 };
 
 /// Product-name alias for building a single-payload FIPS Drop message.
@@ -75,5 +86,46 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[cfg(feature = "nostr-discovery")]
+    #[tokio::test]
+    async fn persistent_quic_session_requires_a_connection_before_io() {
+        let mut session = FipsMobileQuicSession::new(
+            Identity::generate(),
+            FipsMobileQuicSessionConfig::default(),
+        );
+
+        assert_eq!(session.status(), FipsMobileQuicSessionStatus::Idle);
+        assert!(matches!(
+            session.send(b"hello").await,
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::NotConnected
+            ))
+        ));
+        assert!(matches!(
+            session.receive().await,
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::NotConnected
+            ))
+        ));
+    }
+
+    #[cfg(feature = "nostr-discovery")]
+    #[tokio::test]
+    async fn persistent_quic_session_cannot_restart_after_stop() {
+        let mut session = FipsMobileQuicSession::new(
+            Identity::generate(),
+            FipsMobileQuicSessionConfig::default(),
+        );
+
+        session.stop().await.expect("idle session stops");
+        assert_eq!(session.status(), FipsMobileQuicSessionStatus::Stopped);
+        assert!(matches!(
+            session.connect("npub1invalid").await,
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Stopped
+            ))
+        ));
     }
 }

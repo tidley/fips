@@ -1,4 +1,4 @@
-use nostr::prelude::{EventBuilder, Kind, Tag, Timestamp};
+use nostr::prelude::{EventBuilder, Filter, Kind, MatchEventOptions, Tag, Timestamp};
 
 use crate::Identity;
 use crate::config::{
@@ -6,7 +6,7 @@ use crate::config::{
 };
 
 use super::assist::{RATE_LIMIT_MAX_KEYS, allow_in_rate_window};
-use super::runtime::NostrDiscovery;
+use super::runtime::{NostrDiscovery, signal_filter};
 use super::signal::{
     build_peer_assist_probe, build_signal_event, create_assist_grant, create_assist_observed,
     create_assist_request, create_traversal_answer, create_traversal_offer,
@@ -921,6 +921,35 @@ async fn signal_events_use_canonical_gift_wrap_and_preserve_inner_kind() {
         unwrap_signal_event(&receiver, &legacy_event).await,
         Err(BootstrapError::Protocol(_))
     ));
+}
+
+#[tokio::test]
+async fn signal_filter_matches_nip59_gift_wrap_by_recipient_tag() {
+    let sender = nostr::Keys::generate();
+    let recipient = nostr::Keys::generate();
+    let rumor =
+        EventBuilder::new(Kind::Custom(42), "application payload").build(sender.public_key());
+
+    let event = build_signal_event(
+        &sender,
+        recipient.public_key(),
+        rumor,
+        Timestamp::from(Timestamp::now().as_secs() + 30),
+    )
+    .await
+    .expect("NIP-59 gift wrap should build");
+
+    assert_ne!(event.pubkey, recipient.public_key());
+    assert!(
+        signal_filter(recipient.public_key(), Timestamp::from(0))
+            .match_event(&event, MatchEventOptions::new())
+    );
+    assert!(
+        !Filter::new()
+            .kind(Kind::GiftWrap)
+            .author(recipient.public_key())
+            .match_event(&event, MatchEventOptions::new())
+    );
 }
 
 #[tokio::test]

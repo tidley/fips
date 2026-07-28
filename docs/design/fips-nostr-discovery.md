@@ -476,6 +476,10 @@ gift-wrapped per [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.
 and encrypted with [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md),
 so only the intended recipient can decrypt the payload.
 
+The DM subscription filters gift-wrap events by the recipient's outer `#p`
+tag. It does not filter by outer-event author, because NIP-59 uses an
+ephemeral key to sign each GiftWrap.
+
 The initiator performs STUN first (see Phase 4), then builds a
 `TraversalOffer` containing:
 

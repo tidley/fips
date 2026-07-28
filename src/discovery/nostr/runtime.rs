@@ -36,6 +36,13 @@ use crate::discovery::EstablishedTraversal;
 
 const ADVERT_CACHE_STALE_GRACE_MULTIPLIER: u64 = 2;
 
+pub(super) fn signal_filter(recipient: PublicKey, since: Timestamp) -> Filter {
+    Filter::new()
+        .kind(Kind::from(SIGNAL_KIND))
+        .pubkey(recipient)
+        .since(since)
+}
+
 fn short_npub(npub: &str) -> String {
     npub.strip_prefix("npub1")
         .filter(|s| s.len() >= 8)
@@ -623,10 +630,7 @@ impl NostrDiscovery {
         self.client
             .subscribe_to(
                 self.config.dm_relays.clone(),
-                Filter::new()
-                    .kind(Kind::from(SIGNAL_KIND))
-                    .pubkey(self.pubkey)
-                    .since(signal_since),
+                signal_filter(self.pubkey, signal_since),
                 None,
             )
             .await

@@ -6,7 +6,10 @@ use fips::{
     Identity,
     config::PeerConfig,
     discovery::nostr::{BootstrapEvent, NostrDiscovery},
-    quic::{FipsQuicConnection, FipsQuicOptions, FipsQuicStream, connect_persistent},
+    quic::{
+        FipsQuicConnection, FipsQuicOptions, FipsQuicStream, accept_persistent,
+        build_quic_nat_overlay_advert, connect_persistent,
+    },
 };
 use thiserror::Error;
 
@@ -163,6 +166,58 @@ impl FipsMobileQuicSession {
         Ok(())
     }
 
+    /// Advertise a FIPS NAT endpoint, wait for one Nostr/STUN traversal, and
+    /// accept the caller's identity-verified persistent QUIC connection.
+    pub async fn accept(&mut self) -> Result<(), FipsMobileQuicSessionError> {
+        if self.stopped {
+            return Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Stopped,
+            ));
+        }
+        if self.stream.is_some() {
+            return Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Connected,
+            ));
+        }
+
+        let mut discovery_config = self.config.discovery.clone();
+        discovery_config.enabled = true;
+        discovery_config.advertise = true;
+        let advert = build_quic_nat_overlay_advert(&discovery_config);
+        let discovery = NostrDiscovery::start(&self.identity, discovery_config).await?;
+        if let Err(error) = discovery.update_local_advert(Some(advert)).await {
+            let _ = discovery.shutdown().await;
+            return Err(error.into());
+        }
+        let traversal = match self.wait_for_incoming_traversal(&discovery).await {
+            Ok(traversal) => traversal,
+            Err(error) => {
+                let _ = discovery.shutdown().await;
+                return Err(error);
+            }
+        };
+        let connection =
+            match accept_persistent(&self.identity, traversal, self.config.quic.clone()).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let _ = discovery.shutdown().await;
+                    return Err(error.into());
+                }
+            };
+        let stream = match connection.accept_bi().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = discovery.shutdown().await;
+                return Err(error.into());
+            }
+        };
+
+        self.discovery = Some(discovery);
+        self.connection = Some(connection);
+        self.stream = Some(stream);
+        Ok(())
+    }
+
     /// Send one length-delimited application frame on the persistent stream.
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), FipsMobileQuicSessionError> {
         self.stream_mut()?.send_frame(payload).await?;
@@ -240,6 +295,28 @@ impl FipsMobileQuicSession {
             if now >= deadline {
                 return Err(FipsMobileQuicSessionError::TraversalTimeout {
                     peer_npub: peer_npub.to_string(),
+                    timeout: self.config.quic.timeout,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25).min(deadline - now)).await;
+        }
+    }
+
+    async fn wait_for_incoming_traversal(
+        &self,
+        discovery: &NostrDiscovery,
+    ) -> Result<fips::EstablishedTraversal, FipsMobileQuicSessionError> {
+        let deadline = tokio::time::Instant::now() + self.config.quic.timeout;
+        loop {
+            for event in discovery.drain_events().await {
+                if let BootstrapEvent::Established { traversal } = event {
+                    return Ok(traversal);
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(FipsMobileQuicSessionError::TraversalTimeout {
+                    peer_npub: "incoming peer".to_string(),
                     timeout: self.config.quic.timeout,
                 });
             }

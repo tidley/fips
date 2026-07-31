@@ -993,7 +993,7 @@ async fn wait_for_established_traversal(
 }
 
 #[cfg(feature = "nostr-discovery")]
-pub(crate) fn build_quic_nat_overlay_advert(
+pub fn build_quic_nat_overlay_advert(
     config: &crate::config::NostrDiscoveryConfig,
 ) -> crate::discovery::nostr::OverlayAdvert {
     crate::discovery::nostr::OverlayAdvert {

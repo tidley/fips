@@ -14,7 +14,7 @@ use std::{
 use crate::{EstablishedTraversal, Identity, PeerIdentity};
 use quinn::{
     ClientConfig, Endpoint, EndpointConfig, ReadExactError, ReadToEndError, RecvStream, SendStream,
-    ServerConfig, VarInt, WriteError, crypto::rustls::QuicClientConfig,
+    ServerConfig, TransportConfig, VarInt, WriteError, crypto::rustls::QuicClientConfig,
     crypto::rustls::QuicServerConfig,
 };
 use rcgen::{CertificateParams, CustomExtension, KeyPair};
@@ -43,6 +43,11 @@ pub struct FipsQuicOptions {
     pub timeout: Duration,
     /// Maximum inbound stream payload accepted into memory.
     pub max_stream_bytes: usize,
+    /// Maximum application datagram payload and aggregate QUIC datagram buffer.
+    ///
+    /// Datagram delivery is unordered and lossy. Keep this below a typical
+    /// Internet path MTU to avoid fragmentation.
+    pub max_datagram_bytes: usize,
 }
 
 impl Default for FipsQuicOptions {
@@ -50,6 +55,7 @@ impl Default for FipsQuicOptions {
         Self {
             timeout: Duration::from_secs(30),
             max_stream_bytes: 16 * 1024 * 1024,
+            max_datagram_bytes: 1200,
         }
     }
 }
@@ -88,6 +94,7 @@ pub struct FipsQuicConnection {
     peer_npub: String,
     remote_addr: SocketAddr,
     max_frame_bytes: usize,
+    max_datagram_bytes: usize,
 }
 
 impl FipsQuicConnection {
@@ -111,6 +118,41 @@ impl FipsQuicConnection {
     pub async fn accept_bi(&self) -> Result<FipsQuicStream> {
         let (send, recv) = self.connection.accept_bi().await?;
         Ok(FipsQuicStream::new(send, recv, self.max_frame_bytes))
+    }
+
+    /// Return the current maximum application datagram payload, if both peers
+    /// enabled QUIC datagrams.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.connection
+            .max_datagram_size()
+            .map(|size| size.min(self.max_datagram_bytes))
+    }
+
+    /// Send one unordered, unreliable application datagram.
+    pub fn send_datagram(&self, payload: &[u8]) -> Result<()> {
+        let max_datagram_bytes = self
+            .max_datagram_size()
+            .ok_or(FipsQuicError::DatagramsUnsupported)?;
+        if payload.len() > max_datagram_bytes {
+            return Err(FipsQuicError::DatagramTooLarge {
+                datagram_size: payload.len(),
+                max_datagram_bytes,
+            });
+        }
+        self.connection.send_datagram(payload.to_vec().into())?;
+        Ok(())
+    }
+
+    /// Receive one unordered, unreliable application datagram.
+    pub async fn recv_datagram(&self) -> Result<Vec<u8>> {
+        let payload = self.connection.read_datagram().await?;
+        if payload.len() > self.max_datagram_bytes {
+            return Err(FipsQuicError::DatagramTooLarge {
+                datagram_size: payload.len(),
+                max_datagram_bytes: self.max_datagram_bytes,
+            });
+        }
+        Ok(payload.to_vec())
     }
 }
 
@@ -183,6 +225,8 @@ pub enum FipsQuicError {
     Connection(#[from] quinn::ConnectionError),
     #[error("quic write failed: {0}")]
     Write(#[from] WriteError),
+    #[error("quic datagram send failed: {0}")]
+    DatagramSend(#[from] quinn::SendDatagramError),
     #[error("quic read failed: {0}")]
     ReadToEnd(#[from] ReadToEndError),
     #[error("quic frame read failed: {0}")]
@@ -193,6 +237,13 @@ pub enum FipsQuicError {
     FrameTooLarge {
         frame_size: usize,
         max_frame_bytes: usize,
+    },
+    #[error("QUIC datagrams are not enabled by the peer")]
+    DatagramsUnsupported,
+    #[error("QUIC datagram size {datagram_size} exceeds maximum {max_datagram_bytes}")]
+    DatagramTooLarge {
+        datagram_size: usize,
+        max_datagram_bytes: usize,
     },
     #[error("invalid FIPS peer identity: {0}")]
     Identity(#[from] crate::IdentityError),
@@ -245,10 +296,11 @@ pub async fn connect_one_stream(
     payload: &[u8],
     options: FipsQuicOptions,
 ) -> Result<FipsQuicStreamResponse> {
+    let timeout = options.timeout;
     timeout_result(
         "quic client stream",
-        options.timeout,
-        connect_one_stream_inner(identity, traversal, payload, options.max_stream_bytes),
+        timeout,
+        connect_one_stream_inner(identity, traversal, payload, options),
     )
     .await
 }
@@ -260,10 +312,11 @@ pub async fn connect_persistent(
     traversal: EstablishedTraversal,
     options: FipsQuicOptions,
 ) -> Result<FipsQuicConnection> {
+    let timeout = options.timeout;
     timeout_result(
         "quic persistent connection",
-        options.timeout,
-        connect_persistent_inner(identity, traversal, options.max_stream_bytes),
+        timeout,
+        connect_persistent_inner(identity, traversal, options),
     )
     .await
 }
@@ -274,10 +327,11 @@ pub async fn accept_persistent(
     traversal: EstablishedTraversal,
     options: FipsQuicOptions,
 ) -> Result<FipsQuicConnection> {
+    let timeout = options.timeout;
     timeout_result(
         "quic persistent connection",
-        options.timeout,
-        accept_persistent_inner(identity, traversal, options.max_stream_bytes),
+        timeout,
+        accept_persistent_inner(identity, traversal, options),
     )
     .await
 }
@@ -292,10 +346,11 @@ pub async fn accept_one_stream(
     response: &[u8],
     options: FipsQuicOptions,
 ) -> Result<FipsQuicReceivedStream> {
+    let timeout = options.timeout;
     timeout_result(
         "quic server stream",
-        options.timeout,
-        accept_one_stream_inner(identity, traversal, response, options.max_stream_bytes),
+        timeout,
+        accept_one_stream_inner(identity, traversal, response, options),
     )
     .await
 }
@@ -308,15 +363,11 @@ pub async fn accept_one_stream_with_response(
     options: FipsQuicOptions,
     responder: impl FnOnce(&[u8]) -> Vec<u8>,
 ) -> Result<FipsQuicReceivedStream> {
+    let timeout = options.timeout;
     timeout_result(
         "quic server stream",
-        options.timeout,
-        accept_one_stream_with_response_inner(
-            identity,
-            traversal,
-            options.max_stream_bytes,
-            responder,
-        ),
+        timeout,
+        accept_one_stream_with_response_inner(identity, traversal, options, responder),
     )
     .await
 }
@@ -427,7 +478,7 @@ async fn connect_one_stream_inner(
     identity: &Identity,
     traversal: EstablishedTraversal,
     payload: &[u8],
-    max_stream_bytes: usize,
+    options: FipsQuicOptions,
 ) -> Result<FipsQuicStreamResponse> {
     let peer_npub = traversal.peer_npub.clone();
     let remote_addr = traversal.remote_addr;
@@ -440,7 +491,11 @@ async fn connect_one_stream_inner(
         "FIPS QUIC client endpoint connecting"
     );
     let mut endpoint = endpoint_with_socket(None, traversal.socket)?;
-    endpoint.set_default_client_config(build_client_config(identity, &peer_npub)?);
+    endpoint.set_default_client_config(build_client_config(
+        identity,
+        &peer_npub,
+        options.max_datagram_bytes,
+    )?);
 
     let connection = endpoint.connect(remote_addr, "fips-quic")?.await?;
     debug!(
@@ -451,7 +506,7 @@ async fn connect_one_stream_inner(
     let (mut send, mut recv) = connection.open_bi().await?;
     send.write_all(payload).await?;
     send.finish().map_err(|_| FipsQuicError::ClosedStream)?;
-    let response = recv.read_to_end(max_stream_bytes).await?;
+    let response = recv.read_to_end(options.max_stream_bytes).await?;
 
     connection.close(VarInt::from_u32(0), b"done");
     endpoint.wait_idle().await;
@@ -466,31 +521,40 @@ async fn connect_one_stream_inner(
 async fn connect_persistent_inner(
     identity: &Identity,
     traversal: EstablishedTraversal,
-    max_frame_bytes: usize,
+    options: FipsQuicOptions,
 ) -> Result<FipsQuicConnection> {
     let peer_npub = traversal.peer_npub;
     let remote_addr = traversal.remote_addr;
     let mut endpoint = endpoint_with_socket(None, traversal.socket)?;
-    endpoint.set_default_client_config(build_client_config(identity, &peer_npub)?);
+    endpoint.set_default_client_config(build_client_config(
+        identity,
+        &peer_npub,
+        options.max_datagram_bytes,
+    )?);
     let connection = endpoint.connect(remote_addr, "fips-quic")?.await?;
     Ok(FipsQuicConnection {
         _endpoint: endpoint,
         connection,
         peer_npub,
         remote_addr,
-        max_frame_bytes,
+        max_frame_bytes: options.max_stream_bytes,
+        max_datagram_bytes: options.max_datagram_bytes,
     })
 }
 
 async fn accept_persistent_inner(
     identity: &Identity,
     traversal: EstablishedTraversal,
-    max_frame_bytes: usize,
+    options: FipsQuicOptions,
 ) -> Result<FipsQuicConnection> {
     let peer_npub = traversal.peer_npub;
     let remote_addr = traversal.remote_addr;
     let endpoint = endpoint_with_socket(
-        Some(build_server_config(identity, &peer_npub)?),
+        Some(build_server_config(
+            identity,
+            &peer_npub,
+            options.max_datagram_bytes,
+        )?),
         traversal.socket,
     )?;
     let incoming = endpoint.accept().await.ok_or(FipsQuicError::Connection(
@@ -502,7 +566,8 @@ async fn accept_persistent_inner(
         connection,
         peer_npub,
         remote_addr,
-        max_frame_bytes,
+        max_frame_bytes: options.max_stream_bytes,
+        max_datagram_bytes: options.max_datagram_bytes,
     })
 }
 
@@ -510,13 +575,17 @@ async fn accept_one_stream_inner(
     identity: &Identity,
     traversal: EstablishedTraversal,
     response: &[u8],
-    max_stream_bytes: usize,
+    options: FipsQuicOptions,
 ) -> Result<FipsQuicReceivedStream> {
     let peer_npub = traversal.peer_npub.clone();
     let remote_addr = traversal.remote_addr;
     let local_addr = traversal.socket.local_addr().ok();
     let endpoint = endpoint_with_socket(
-        Some(build_server_config(identity, &peer_npub)?),
+        Some(build_server_config(
+            identity,
+            &peer_npub,
+            options.max_datagram_bytes,
+        )?),
         traversal.socket,
     )?;
     debug!(
@@ -536,7 +605,7 @@ async fn accept_one_stream_inner(
         "FIPS QUIC server connection accepted"
     );
     let (mut send, mut recv) = connection.accept_bi().await?;
-    let request = recv.read_to_end(max_stream_bytes).await?;
+    let request = recv.read_to_end(options.max_stream_bytes).await?;
     send.write_all(response).await?;
     send.finish().map_err(|_| FipsQuicError::ClosedStream)?;
     let _ = send.stopped().await;
@@ -554,14 +623,18 @@ async fn accept_one_stream_inner(
 async fn accept_one_stream_with_response_inner(
     identity: &Identity,
     traversal: EstablishedTraversal,
-    max_stream_bytes: usize,
+    options: FipsQuicOptions,
     responder: impl FnOnce(&[u8]) -> Vec<u8>,
 ) -> Result<FipsQuicReceivedStream> {
     let peer_npub = traversal.peer_npub.clone();
     let remote_addr = traversal.remote_addr;
     let local_addr = traversal.socket.local_addr().ok();
     let endpoint = endpoint_with_socket(
-        Some(build_server_config(identity, &peer_npub)?),
+        Some(build_server_config(
+            identity,
+            &peer_npub,
+            options.max_datagram_bytes,
+        )?),
         traversal.socket,
     )?;
     debug!(
@@ -581,7 +654,7 @@ async fn accept_one_stream_with_response_inner(
         "FIPS QUIC server connection accepted"
     );
     let (mut send, mut recv) = connection.accept_bi().await?;
-    let request = recv.read_to_end(max_stream_bytes).await?;
+    let request = recv.read_to_end(options.max_stream_bytes).await?;
     let response = responder(&request);
     send.write_all(&response).await?;
     send.finish().map_err(|_| FipsQuicError::ClosedStream)?;
@@ -610,19 +683,27 @@ fn endpoint_with_socket(
     )?)
 }
 
-fn build_client_config(identity: &Identity, expected_peer_npub: &str) -> Result<ClientConfig> {
+fn build_client_config(
+    identity: &Identity,
+    expected_peer_npub: &str,
+    max_datagram_bytes: usize,
+) -> Result<ClientConfig> {
     let local = build_local_certificate(identity)?;
     let mut client_crypto = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(FipsQuicPeerVerifier::new(expected_peer_npub)))
         .with_client_auth_cert(local.cert_chain, local.private_key)?;
     client_crypto.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(
-        client_crypto,
-    )?)))
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
+    config.transport_config(datagram_transport_config(max_datagram_bytes));
+    Ok(config)
 }
 
-fn build_server_config(identity: &Identity, expected_peer_npub: &str) -> Result<ServerConfig> {
+fn build_server_config(
+    identity: &Identity,
+    expected_peer_npub: &str,
+    max_datagram_bytes: usize,
+) -> Result<ServerConfig> {
     let local = build_local_certificate(identity)?;
     let mut server_crypto = rustls::ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(FipsQuicPeerVerifier::new(expected_peer_npub)))
@@ -631,10 +712,19 @@ fn build_server_config(identity: &Identity, expected_peer_npub: &str) -> Result<
 
     let mut server_config =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
-    let transport = Arc::get_mut(&mut server_config.transport)
-        .expect("new server config has a unique transport config");
+    let mut transport = TransportConfig::default();
     transport.max_concurrent_uni_streams(0_u8.into());
+    transport.datagram_receive_buffer_size(Some(max_datagram_bytes));
+    transport.datagram_send_buffer_size(max_datagram_bytes);
+    server_config.transport = Arc::new(transport);
     Ok(server_config)
+}
+
+fn datagram_transport_config(max_datagram_bytes: usize) -> Arc<TransportConfig> {
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(max_datagram_bytes));
+    transport.datagram_send_buffer_size(max_datagram_bytes);
+    Arc::new(transport)
 }
 
 fn build_local_certificate(identity: &Identity) -> Result<LocalQuicCertificate> {
@@ -1171,6 +1261,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn persistent_quic_connection_exchanges_bounded_datagrams() {
+        let client_identity = Identity::generate();
+        let server_identity = Identity::generate();
+        let client_npub = client_identity.npub();
+        let server_npub = server_identity.npub();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let options = FipsQuicOptions {
+            timeout: Duration::from_secs(10),
+            max_datagram_bytes: 256,
+            ..FipsQuicOptions::default()
+        };
+
+        let server_traversal = EstablishedTraversal::new(
+            "persistent-datagram-test",
+            client_npub,
+            client_addr,
+            server_socket,
+        );
+        let client_traversal = EstablishedTraversal::new(
+            "persistent-datagram-test",
+            server_npub,
+            server_addr,
+            client_socket,
+        );
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let server_options = options.clone();
+        let server = tokio::spawn(async move {
+            let connection = accept_persistent(&server_identity, server_traversal, server_options)
+                .await
+                .unwrap();
+            assert_eq!(connection.recv_datagram().await.unwrap(), b"audio frame");
+            connection.send_datagram(b"audio reply").unwrap();
+            let _ = done_rx.await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let connection = connect_persistent(&client_identity, client_traversal, options)
+            .await
+            .unwrap();
+        assert!(matches!(
+            connection.max_datagram_size(),
+            Some(size) if size > b"audio frame".len() && size <= 256
+        ));
+        connection.send_datagram(b"audio frame").unwrap();
+        assert_eq!(connection.recv_datagram().await.unwrap(), b"audio reply");
+        let _ = done_tx.send(());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn persistent_quic_stream_rejects_oversize_inbound_frame_before_allocating() {
         let client_identity = Identity::generate();
         let server_identity = Identity::generate();
@@ -1181,6 +1326,7 @@ mod tests {
         let options = FipsQuicOptions {
             timeout: Duration::from_secs(10),
             max_stream_bytes: 4,
+            ..FipsQuicOptions::default()
         };
 
         let server_traversal = EstablishedTraversal::new(

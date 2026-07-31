@@ -62,6 +62,9 @@ pub enum FipsMobileQuicSessionError {
     /// Persistent QUIC setup or framed I/O failed.
     #[error("persistent QUIC failed: {0}")]
     Quic(#[from] fips::quic::FipsQuicError),
+    /// The remote peer did not negotiate QUIC datagram support.
+    #[error("persistent QUIC peer does not support datagrams")]
+    DatagramsUnsupported,
 }
 
 /// Owns the identity, Nostr runtime, QUIC connection, and framed app stream.
@@ -171,6 +174,24 @@ impl FipsMobileQuicSession {
         Ok(self.stream_mut()?.recv_frame().await?)
     }
 
+    /// Return the current maximum lossy-media datagram payload accepted by both peers.
+    pub fn max_datagram_size(&self) -> Result<usize, FipsMobileQuicSessionError> {
+        self.connection()?
+            .max_datagram_size()
+            .ok_or(FipsMobileQuicSessionError::DatagramsUnsupported)
+    }
+
+    /// Send one unordered, unreliable media datagram.
+    pub fn send_datagram(&self, payload: &[u8]) -> Result<(), FipsMobileQuicSessionError> {
+        self.connection()?.send_datagram(payload)?;
+        Ok(())
+    }
+
+    /// Receive one unordered, unreliable media datagram.
+    pub async fn receive_datagram(&self) -> Result<Vec<u8>, FipsMobileQuicSessionError> {
+        Ok(self.connection()?.recv_datagram().await?)
+    }
+
     /// Release the framed stream, QUIC connection, and Nostr runtime permanently.
     pub async fn stop(&mut self) -> Result<(), FipsMobileQuicSessionError> {
         if self.stopped {
@@ -234,6 +255,19 @@ impl FipsMobileQuicSession {
         }
         self.stream
             .as_mut()
+            .ok_or(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::NotConnected,
+            ))
+    }
+
+    fn connection(&self) -> Result<&FipsQuicConnection, FipsMobileQuicSessionError> {
+        if self.stopped {
+            return Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Stopped,
+            ));
+        }
+        self.connection
+            .as_ref()
             .ok_or(FipsMobileQuicSessionError::Status(
                 FipsMobileQuicSessionStatus::NotConnected,
             ))

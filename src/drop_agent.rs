@@ -236,6 +236,7 @@ async fn run_quic_receiver(
                         let options = crate::quic::FipsQuicOptions {
                             timeout: Duration::from_secs(45),
                             max_stream_bytes: 16 * 1024 * 1024,
+                            ..crate::quic::FipsQuicOptions::default()
                         };
                         let result = crate::quic::accept_one_stream_with_response(
                             identity.as_ref(),

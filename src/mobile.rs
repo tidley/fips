@@ -442,6 +442,7 @@ impl FipsMobileClient {
             crate::quic::FipsQuicOptions {
                 timeout: Duration::from_secs(60),
                 max_stream_bytes: 64 * 1024,
+                ..crate::quic::FipsQuicOptions::default()
             },
         )
         .await?;
@@ -524,6 +525,7 @@ impl FipsMobileClient {
         let options = crate::quic::FipsQuicOptions {
             timeout: Duration::from_secs(60),
             max_stream_bytes: max_response_bytes,
+            ..crate::quic::FipsQuicOptions::default()
         };
         let mut last_error = None;
         for attempt in 0..2 {
@@ -1843,7 +1845,7 @@ tun:
 dns:
   enabled: true
 "#,
-            MOBILE_RESPONSE_PORT + 1,
+            MOBILE_RESPONSE_PORT + 2,
         )
         .await
         .unwrap();

@@ -109,6 +109,18 @@ mod tests {
                 FipsMobileQuicSessionStatus::NotConnected
             ))
         ));
+        assert!(matches!(
+            session.send_datagram(b"audio"),
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::NotConnected
+            ))
+        ));
+        assert!(matches!(
+            session.max_datagram_size(),
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::NotConnected
+            ))
+        ));
     }
 
     #[cfg(feature = "nostr-discovery")]

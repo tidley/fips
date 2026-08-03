@@ -10,7 +10,7 @@ use nostr::prelude::{
 };
 use nostr_sdk::{Client, ClientOptions, prelude::RelayPoolNotification};
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
@@ -162,10 +162,15 @@ impl NostrDiscovery {
             test_sent_deletes: Mutex::new(Vec::new()),
         });
 
+        // A broadcast receiver only receives notifications sent after it is
+        // created. Create it before the relay subscriptions so an offer that
+        // arrives in a subscription replay cannot be lost before the notify
+        // task starts polling.
+        let notifications = runtime.client.notifications();
         runtime.subscribe().await?;
         runtime.publish_inbox_relays().await?;
         *runtime.advertise_task.lock().await = Some(runtime.clone().spawn_advertise_loop());
-        *runtime.notify_task.lock().await = Some(runtime.clone().spawn_notify_loop());
+        *runtime.notify_task.lock().await = Some(runtime.clone().spawn_notify_loop(notifications));
 
         Ok(runtime)
     }
@@ -427,10 +432,19 @@ impl NostrDiscovery {
         Ok(())
     }
 
-    fn spawn_notify_loop(self: Arc<Self>) -> JoinHandle<()> {
+    fn spawn_notify_loop(
+        self: Arc<Self>,
+        mut notifications: broadcast::Receiver<RelayPoolNotification>,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            let mut notifications = self.client.notifications();
-            while let Ok(notification) = notifications.recv().await {
+            loop {
+                let notification = match notifications.recv().await {
+                    Ok(notification) => notification,
+                    // A later relay event may contain a fresh advert or offer,
+                    // so one overloaded receive must not end discovery.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 if let RelayPoolNotification::Event { event, .. } = notification {
                     if event.kind == Kind::Custom(ADVERT_KIND) {
                         let author_npub = event.pubkey.to_bech32().expect("infallible");

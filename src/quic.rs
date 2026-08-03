@@ -110,13 +110,17 @@ impl FipsQuicConnection {
 
     /// Open a bidirectional stream that uses 32-bit big-endian length frames.
     pub async fn open_bi(&self) -> Result<FipsQuicStream> {
+        debug!(peer = %self.peer_npub, "FIPS QUIC opening persistent stream");
         let (send, recv) = self.connection.open_bi().await?;
+        debug!(peer = %self.peer_npub, "FIPS QUIC persistent stream opened");
         Ok(FipsQuicStream::new(send, recv, self.max_frame_bytes))
     }
 
     /// Accept a bidirectional stream that uses 32-bit big-endian length frames.
     pub async fn accept_bi(&self) -> Result<FipsQuicStream> {
+        debug!(peer = %self.peer_npub, "FIPS QUIC awaiting persistent stream");
         let (send, recv) = self.connection.accept_bi().await?;
+        debug!(peer = %self.peer_npub, "FIPS QUIC persistent stream accepted");
         Ok(FipsQuicStream::new(send, recv, self.max_frame_bytes))
     }
 
@@ -497,7 +501,9 @@ async fn connect_one_stream_inner(
         options.max_datagram_bytes,
     )?);
 
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC client connecting");
     let connection = endpoint.connect(remote_addr, "fips-quic")?.await?;
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC client connected");
     debug!(
         peer = %peer_npub,
         remote = %remote_addr,
@@ -531,7 +537,9 @@ async fn connect_persistent_inner(
         &peer_npub,
         options.max_datagram_bytes,
     )?);
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC persistent client connecting");
     let connection = endpoint.connect(remote_addr, "fips-quic")?.await?;
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC persistent client connected");
     Ok(FipsQuicConnection {
         _endpoint: endpoint,
         connection,
@@ -557,10 +565,12 @@ async fn accept_persistent_inner(
         )?),
         traversal.socket,
     )?;
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC server awaiting connection");
     let incoming = endpoint.accept().await.ok_or(FipsQuicError::Connection(
         quinn::ConnectionError::LocallyClosed,
     ))?;
     let connection = incoming.await?;
+    debug!(peer = %peer_npub, remote = %remote_addr, "FIPS QUIC server accepted connection");
     Ok(FipsQuicConnection {
         _endpoint: endpoint,
         connection,

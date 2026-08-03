@@ -13,6 +13,10 @@ use fips::{
 };
 use thiserror::Error;
 
+// The responder receives its traversal event when the shared UDP punch succeeds,
+// then needs one event-loop turn to install the QUIC server on that socket.
+const RESPONDER_QUIC_READY_DELAY: Duration = Duration::from_millis(100);
+
 /// Settings for an app-owned persistent QUIC session.
 #[derive(Clone, Debug)]
 pub struct FipsMobileQuicSessionConfig {
@@ -70,6 +74,9 @@ pub enum FipsMobileQuicSessionError {
     /// The remote peer did not negotiate QUIC datagram support.
     #[error("persistent QUIC peer does not support datagrams")]
     DatagramsUnsupported,
+    /// The stream opened by the peer did not include the session preface.
+    #[error("persistent QUIC stream is missing its empty session preface")]
+    InvalidStreamPreface,
 }
 
 /// Owns the identity, Nostr runtime, QUIC connection, and framed app stream.
@@ -146,6 +153,7 @@ impl FipsMobileQuicSession {
                 return Err(error);
             }
         };
+        tokio::time::sleep(RESPONDER_QUIC_READY_DELAY).await;
         let connection =
             match connect_persistent(&self.identity, traversal, self.config.quic.clone()).await {
                 Ok(connection) => connection,
@@ -154,13 +162,19 @@ impl FipsMobileQuicSession {
                     return Err(error.into());
                 }
             };
-        let stream = match connection.open_bi().await {
+        let mut stream = match connection.open_bi().await {
             Ok(stream) => stream,
             Err(error) => {
                 let _ = discovery.shutdown().await;
                 return Err(error.into());
             }
         };
+        // Opening a QUIC stream alone need not send packets. This preface makes
+        // the stream observable before the accepting facade returns to its app.
+        if let Err(error) = stream.send_frame(&[]).await {
+            let _ = discovery.shutdown().await;
+            return Err(error.into());
+        }
 
         self.discovery = Some(discovery);
         self.connection = Some(connection);
@@ -229,13 +243,18 @@ impl FipsMobileQuicSession {
                     return Err(error.into());
                 }
             };
-        let stream = match connection.accept_bi().await {
+        let mut stream = match connection.accept_bi().await {
             Ok(stream) => stream,
             Err(error) => {
                 let _ = self.shutdown_discovery().await;
                 return Err(error.into());
             }
         };
+        match stream.recv_frame().await {
+            Ok(preface) if preface.is_empty() => {}
+            Ok(_) => return Err(FipsMobileQuicSessionError::InvalidStreamPreface),
+            Err(error) => return Err(error.into()),
+        }
 
         self.connection = Some(connection);
         self.stream = Some(stream);

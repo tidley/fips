@@ -1593,58 +1593,72 @@ impl NostrDiscovery {
             return Ok(cached.advert);
         }
 
-        let events = self
-            .client
-            .fetch_events_from(
-                self.config.advert_relays.clone(),
-                Filter::new()
-                    .author(target_pubkey)
-                    .kind(Kind::Custom(ADVERT_KIND))
-                    .identifier(ADVERT_IDENTIFIER),
-                Duration::from_secs(2),
-            )
-            .await
-            .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
+        // An answering peer publishes its advert immediately before the caller
+        // starts discovery. Relay publication and query visibility are not
+        // atomic, so one two-second fetch can miss a valid fresh advert.
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.signal_ttl_secs.max(1));
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let events = self
+                .client
+                .fetch_events_from(
+                    self.config.advert_relays.clone(),
+                    Filter::new()
+                        .author(target_pubkey)
+                        .kind(Kind::Custom(ADVERT_KIND))
+                        .identifier(ADVERT_IDENTIFIER),
+                    remaining.min(Duration::from_secs(2)),
+                )
+                .await
+                .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
 
-        let mut best: Option<CachedOverlayAdvert> = None;
-        for event in events.iter() {
-            let Some(valid_until_ms) = self.event_valid_until_ms(event) else {
-                continue;
-            };
-            let Ok(advert) = Self::parse_overlay_advert_event(event, &self.config.app) else {
-                continue;
-            };
-            let author_npub = event.pubkey.to_bech32().expect("infallible");
-            if author_npub != peer_npub {
-                continue;
+            let mut best: Option<CachedOverlayAdvert> = None;
+            for event in events.iter() {
+                let Some(valid_until_ms) = self.event_valid_until_ms(event) else {
+                    continue;
+                };
+                let Ok(advert) = Self::parse_overlay_advert_event(event, &self.config.app) else {
+                    continue;
+                };
+                let author_npub = event.pubkey.to_bech32().expect("infallible");
+                if author_npub != peer_npub {
+                    continue;
+                }
+                let replace = best
+                    .as_ref()
+                    .map(|current| event.created_at.as_secs() >= current.created_at)
+                    .unwrap_or(true);
+                if replace {
+                    best = Some(CachedOverlayAdvert {
+                        author_npub,
+                        advert,
+                        created_at: event.created_at.as_secs(),
+                        valid_until_ms,
+                    });
+                }
             }
-            let replace = best
-                .as_ref()
-                .map(|current| event.created_at.as_secs() >= current.created_at)
-                .unwrap_or(true);
-            if replace {
-                best = Some(CachedOverlayAdvert {
-                    author_npub,
-                    advert,
-                    created_at: event.created_at.as_secs(),
-                    valid_until_ms,
-                });
+
+            if let Some(cached) = best {
+                debug!(
+                    peer = %short_npub(peer_npub),
+                    source = "relay-fetch",
+                    endpoints = %endpoint_summary(&cached.advert.endpoints),
+                    "advert: resolved"
+                );
+                self.advert_cache
+                    .write()
+                    .await
+                    .insert(peer_npub.to_string(), cached.clone());
+                self.prune_advert_cache().await;
+                return Ok(cached.advert);
             }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BootstrapError::MissingAdvert(peer_npub.to_string()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-
-        let cached = best.ok_or_else(|| BootstrapError::MissingAdvert(peer_npub.to_string()))?;
-        debug!(
-            peer = %short_npub(peer_npub),
-            source = "relay-fetch",
-            endpoints = %endpoint_summary(&cached.advert.endpoints),
-            "advert: resolved"
-        );
-        self.advert_cache
-            .write()
-            .await
-            .insert(peer_npub.to_string(), cached.clone());
-        self.prune_advert_cache().await;
-        Ok(cached.advert)
     }
 
     async fn preferred_signal_relays(

@@ -140,4 +140,20 @@ mod tests {
             ))
         ));
     }
+
+    #[cfg(feature = "nostr-discovery")]
+    #[tokio::test]
+    async fn accepting_session_requires_advert_to_start_before_completion() {
+        let mut session = FipsMobileQuicSession::new(
+            Identity::generate(),
+            FipsMobileQuicSessionConfig::default(),
+        );
+
+        assert!(matches!(
+            session.accept().await,
+            Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Idle
+            ))
+        ));
+    }
 }

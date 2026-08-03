@@ -38,6 +38,8 @@ pub enum FipsMobileQuicSessionStatus {
     Idle,
     /// No persistent stream is available for application I/O.
     NotConnected,
+    /// The local NAT advert is published and this session is waiting for a caller.
+    Accepting,
     /// A persistent, identity-verified QUIC stream is available.
     Connected,
     /// The facade has released all resources and cannot be reused.
@@ -104,6 +106,8 @@ impl FipsMobileQuicSession {
             FipsMobileQuicSessionStatus::Stopped
         } else if self.stream.is_some() {
             FipsMobileQuicSessionStatus::Connected
+        } else if self.discovery.is_some() {
+            FipsMobileQuicSessionStatus::Accepting
         } else {
             FipsMobileQuicSessionStatus::Idle
         }
@@ -119,10 +123,8 @@ impl FipsMobileQuicSession {
                 FipsMobileQuicSessionStatus::Stopped,
             ));
         }
-        if self.stream.is_some() {
-            return Err(FipsMobileQuicSessionError::Status(
-                FipsMobileQuicSessionStatus::Connected,
-            ));
+        if self.stream.is_some() || self.discovery.is_some() {
+            return Err(FipsMobileQuicSessionError::Status(self.status()));
         }
 
         let peer_npub = peer_npub.into();
@@ -166,18 +168,18 @@ impl FipsMobileQuicSession {
         Ok(())
     }
 
-    /// Advertise a FIPS NAT endpoint, wait for one Nostr/STUN traversal, and
-    /// accept the caller's identity-verified persistent QUIC connection.
-    pub async fn accept(&mut self) -> Result<(), FipsMobileQuicSessionError> {
+    /// Publish a FIPS NAT advert and begin accepting an incoming connection.
+    ///
+    /// This returns once the advert has been published. Call [`Self::accept`] to
+    /// wait for traversal and complete the identity-verified QUIC connection.
+    pub async fn start_accept(&mut self) -> Result<(), FipsMobileQuicSessionError> {
         if self.stopped {
             return Err(FipsMobileQuicSessionError::Status(
                 FipsMobileQuicSessionStatus::Stopped,
             ));
         }
-        if self.stream.is_some() {
-            return Err(FipsMobileQuicSessionError::Status(
-                FipsMobileQuicSessionStatus::Connected,
-            ));
+        if self.stream.is_some() || self.discovery.is_some() {
+            return Err(FipsMobileQuicSessionError::Status(self.status()));
         }
 
         let mut discovery_config = self.config.discovery.clone();
@@ -189,10 +191,33 @@ impl FipsMobileQuicSession {
             let _ = discovery.shutdown().await;
             return Err(error.into());
         }
-        let traversal = match self.wait_for_incoming_traversal(&discovery).await {
+        self.discovery = Some(discovery);
+        Ok(())
+    }
+
+    /// Wait for traversal after [`Self::start_accept`] and accept the caller's
+    /// identity-verified persistent QUIC connection.
+    pub async fn accept(&mut self) -> Result<(), FipsMobileQuicSessionError> {
+        if self.stopped {
+            return Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Stopped,
+            ));
+        }
+        if self.stream.is_some() {
+            return Err(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Connected,
+            ));
+        }
+        let discovery = self
+            .discovery
+            .as_ref()
+            .ok_or(FipsMobileQuicSessionError::Status(
+                FipsMobileQuicSessionStatus::Idle,
+            ))?;
+        let traversal = match self.wait_for_incoming_traversal(discovery).await {
             Ok(traversal) => traversal,
             Err(error) => {
-                let _ = discovery.shutdown().await;
+                let _ = self.shutdown_discovery().await;
                 return Err(error);
             }
         };
@@ -200,19 +225,18 @@ impl FipsMobileQuicSession {
             match accept_persistent(&self.identity, traversal, self.config.quic.clone()).await {
                 Ok(connection) => connection,
                 Err(error) => {
-                    let _ = discovery.shutdown().await;
+                    let _ = self.shutdown_discovery().await;
                     return Err(error.into());
                 }
             };
         let stream = match connection.accept_bi().await {
             Ok(stream) => stream,
             Err(error) => {
-                let _ = discovery.shutdown().await;
+                let _ = self.shutdown_discovery().await;
                 return Err(error.into());
             }
         };
 
-        self.discovery = Some(discovery);
         self.connection = Some(connection);
         self.stream = Some(stream);
         Ok(())
@@ -258,6 +282,11 @@ impl FipsMobileQuicSession {
         self.stopped = true;
         self.stream.take();
         self.connection.take();
+        self.shutdown_discovery().await?;
+        Ok(())
+    }
+
+    async fn shutdown_discovery(&mut self) -> Result<(), FipsMobileQuicSessionError> {
         if let Some(discovery) = self.discovery.take() {
             discovery.shutdown().await?;
         }

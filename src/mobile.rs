@@ -412,6 +412,37 @@ impl FipsMobileClient {
         Ok(message)
     }
 
+    /// Send one bounded application frame through an established FIPS service
+    /// session. Callers own their port and payload protocol.
+    pub async fn send_service_frame_to_npub(
+        &self,
+        npub: &str,
+        src_port: u16,
+        dst_port: u16,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), FipsMobileError> {
+        let peer_identity = PeerIdentity::from_npub(npub)?;
+        self.wait_for_session_npub(npub, timeout).await?;
+        let outbound = ServiceOutbound {
+            dest_addr: *peer_identity.node_addr(),
+            src_port,
+            dst_port,
+            payload,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.command_tx
+            .send(EmbeddedNodeCommand::SendServiceData {
+                outbound,
+                respond_to: Some(tx),
+            })
+            .await
+            .map_err(|_| FipsMobileError::CommandLoopClosed)?;
+        rx.await
+            .map_err(|_| FipsMobileError::ResponseDropped)?
+            .map_err(FipsMobileError::Command)
+    }
+
     /// Compatibility alias for callers that still use the old PoC name.
     pub async fn send_dropbox_blob_to_npub(
         &mut self,

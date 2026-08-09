@@ -6,6 +6,7 @@
 //! aliases for FIPS Drop so new bindings do not need to learn the older
 //! dropbox terminology.
 
+pub mod application;
 pub mod quic;
 #[cfg(feature = "nostr-discovery")]
 pub mod session;
@@ -34,6 +35,12 @@ pub use fips::dropbox::{
     DROPBOX_SERVICE_PORT as FIPS_DROP_SERVICE_PORT, DropboxError as FipsDropError,
     DropboxMessage as FipsDropMessage, DropboxResult as FipsDropResult,
     encode_b64 as encode_fips_drop_b64, sha256_hex as fips_drop_sha256_hex,
+};
+
+pub use application::{
+    FIPS_APPLICATION_FRAME_BYTES, FIPS_APPLICATION_FRAME_HEADER_BYTES, FIPS_APPLICATION_MAX_CHUNKS,
+    FIPS_APPLICATION_MAX_PAYLOAD_BYTES, FIPS_APPLICATION_PROTOCOL_VERSION, FipsApplicationEnvelope,
+    FipsApplicationError, FipsApplicationFrameAssembler, fips_application_service_frames,
 };
 
 #[cfg(feature = "nostr-discovery")]
